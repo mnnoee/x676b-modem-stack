@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Parse and display incoming +CMT SMS messages from /var/log/md1/urc.log."""
+import os
+import re
+import sys
+
+URC_LOG = os.environ.get("MD1D_URC_LOG", "/var/log/md1/urc.log")
+CMT_RE = re.compile(r'^\[(\d+)\]\s+\+CMT:\s+"([^"]*)"\s*,\s*[^,]*,\s*"([^"]*)"')
+HEX_RE = re.compile(r"^[0-9A-Fa-f]+$")
+
+
+def decode_body(raw):
+    s = raw.strip()
+    if len(s) >= 4 and len(s) % 2 == 0 and HEX_RE.match(s):
+        b = bytes.fromhex(s)
+        # Concatenated SMS UDH: 05 00 03 <ref> <total> <seq>
+        note = ""
+        if len(b) >= 6 and b[0] == 0x05 and b[1] == 0x00 and b[2] == 0x03:
+            note = f"[part {b[5]}/{b[4]} ref={b[3]:02x}] "
+            b = b[6:]
+        elif len(b) >= 7 and b[0] == 0x06 and b[1] == 0x08 and b[2] == 0x04:
+            note = f"[part {b[6]}/{b[5]} ref={b[3]:02x}{b[4]:02x}] "
+            b = b[7:]
+        try:
+            return note + b.decode("utf-16-be")
+        except UnicodeDecodeError:
+            return raw
+    return raw
+
+
+def decode_sender(sender):
+    # Sometimes MTK sends UCS2/packed alpha sender inside quotes
+    return sender
+
+
+def main():
+    limit = int(sys.argv[1]) if len(sys.argv) > 1 else 20
+    if not os.path.exists(URC_LOG):
+        print(f"No URC log at {URC_LOG}", file=sys.stderr)
+        return 1
+    with open(URC_LOG, "r", errors="replace") as f:
+        lines = [ln.rstrip("\r\n") for ln in f]
+
+    msgs = []
+    i = 0
+    while i < len(lines):
+        m = CMT_RE.match(lines[i])
+        if m:
+            ts, sender, date = m.group(1), decode_sender(m.group(2)), m.group(3)
+            body = ""
+            if i + 1 < len(lines):
+                bm = re.match(r"^\[\d+\]\s+(.*)$", lines[i + 1])
+                if bm and not bm.group(1).startswith("+"):
+                    body = decode_body(bm.group(1))
+                    i += 1
+            msgs.append((date, sender, body))
+        i += 1
+
+    if not msgs:
+        print("No incoming SMS found.")
+        return 0
+    for date, sender, body in msgs[-limit:]:
+        print(f"[{date}] {sender}: {body}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

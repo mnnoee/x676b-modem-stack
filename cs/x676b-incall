@@ -1,0 +1,102 @@
+#!/bin/bash
+# x676b-incall — wait for an incoming call (MT), answer it, and bring up
+# the verified clean 8000 Hz / 2 ch full-duplex earpiece audio path.
+#
+# Usage: x676b-incall [wait_seconds] [rate] [ch] [dl_gain]
+#   wait_seconds: how long to wait for RING/INCOMING (default 60s)
+set -u
+WAIT=${1:-60}
+RATE=${2:-8000}
+CH=${3:-2}
+DLGAIN=${4:-32768}
+LOG=/var/log/x676b-incall.log
+: >"$LOG"
+
+note() { echo "$(date '+%H:%M:%S') $*" | tee -a "$LOG"; }
+note "waiting for incoming call (up to ${WAIT}s, ${RATE} Hz ${CH} ch)"
+
+ringing=0
+for _ in $(seq 1 $((WAIT * 2))); do
+    st=$(sed -n 's/^call_state=//p' /run/md1d/call 2>/dev/null)
+    if [ "$st" = "INCOMING" ] || [ "$st" = "RINGING" ] || [ "$st" = "ALERTING" ]; then
+        caller=$(sed -n 's/^caller=//p' /run/md1d/call 2>/dev/null)
+        note "incoming call detected (state=$st caller=${caller:-unknown})"
+        ringing=1
+        break
+    fi
+    sleep 0.5
+done
+
+if [ "$ringing" = 0 ]; then
+    note "timeout waiting for incoming call"
+    exit 1
+fi
+
+note "answering with ATA"
+md1d at ATA >>"$LOG" 2>&1
+
+# Wait briefly for ACTIVE
+for _ in $(seq 1 20); do
+    st=$(sed -n 's/^call_state=//p' /run/md1d/call 2>/dev/null)
+    [ "$st" = "ACTIVE" ] && break
+    [ "$st" = "IDLE" ] && { note "call dropped during answer"; exit 1; }
+    sleep 0.25
+done
+
+/usr/local/bin/x676b-sph-param --profile Normal --band WB >>"$LOG" 2>&1 || true
+
+# Clean unused routes / prevent acoustic loop
+amixer -c0 cset name='ADDA_DL_CH1 ADDA_UL_CH1' off >/dev/null 2>&1
+amixer -c0 cset name='ADDA_DL_CH1 ADDA_UL_CH2' off >/dev/null 2>&1
+amixer -c0 cset name='ADDA_DL_CH2 ADDA_UL_CH1' off >/dev/null 2>&1
+amixer -c0 cset name='ADDA_DL_CH2 ADDA_UL_CH2' off >/dev/null 2>&1
+amixer -c0 cset name='UL2_CH1 PCM_2_CAP_CH1' off >/dev/null 2>&1
+amixer -c0 cset name='PCM_2_PB_CH1 DL2_CH1' off >/dev/null 2>&1
+amixer -c0 cset name='PCM_2_PB_CH4 DL1_CH1' off >/dev/null 2>&1
+amixer -c0 cset name='Sidetone Filter Switch' off >/dev/null 2>&1
+amixer -c0 cset name='Sidetone_Gain' 0 >/dev/null 2>&1
+amixer -c0 cset name='Ext_Speaker_Amp Switch' off >/dev/null 2>&1
+amixer -c0 cset name='Lineout Volume' 0,0 >/dev/null 2>&1
+amixer -c0 cset name='LOL Mux' 'Open' >/dev/null 2>&1
+amixer -c0 cset name='Headphone Volume' 0,0 >/dev/null 2>&1
+
+# Downlink -> earpiece (Handset Volume capped at 4)
+amixer -c0 cset name='ADDA_DL_CH1 PCM_2_CAP_CH1' on >/dev/null 2>&1
+amixer -c0 cset name='ADDA_DL_CH2 PCM_2_CAP_CH1' on >/dev/null 2>&1
+amixer -c0 cset name='ADDA_DL_GAIN' "$DLGAIN" >/dev/null 2>&1
+amixer -c0 cset name='RCV Mux' 'Voice Playback' >/dev/null 2>&1
+amixer -c0 cset name='Handset Volume' 4 >/dev/null 2>&1
+
+# Uplink: mic -> PCM_2
+amixer -c0 cset name='ADC L Mux' 'Left Preamplifier' >/dev/null 2>&1
+amixer -c0 cset name='ADC R Mux' 'Right Preamplifier' >/dev/null 2>&1
+amixer -c0 cset name='PGA L Mux' 'AIN0' >/dev/null 2>&1
+amixer -c0 cset name='PGA R Mux' 'AIN0' >/dev/null 2>&1
+amixer -c0 cset name='PGA Volume' 2,2 >/dev/null 2>&1 || amixer -c0 cset name='PGA Volume' 2 >/dev/null 2>&1
+amixer -c0 cset name='Speech_Mic_Mute' 0 >/dev/null 2>&1
+amixer -c0 cset name='PCM_2_PB_CH1 ADDA_UL_CH1' on >/dev/null 2>&1
+amixer -c0 cset name='PCM_2_PB_CH2 ADDA_UL_CH2' on >/dev/null 2>&1
+
+setsid /usr/local/bin/pcm2ctl start "$RATE" "$CH" 600 >>"$LOG" 2>&1 </dev/null &
+P2PID=$!
+setsid /usr/local/bin/pcm2ctl cap "$RATE" "$CH" 600 >>"$LOG" 2>&1 </dev/null &
+P2CPID=$!
+sleep 1
+
+setsid /usr/local/bin/speechd voice 0 1 600 >>"$LOG" 2>&1 </dev/null &
+SPID=$!
+note "call active (pcm2=${P2PID}/${P2CPID} speechd=${SPID}), waiting for hangup"
+
+while true; do
+    st=$(sed -n 's/^call_state=//p' /run/md1d/call 2>/dev/null)
+    if [ "$st" = "IDLE" ]; then
+        note "call ended (IDLE)"
+        break
+    fi
+    sleep 0.5
+done
+
+kill -TERM "$SPID" "$P2PID" "$P2CPID" 2>/dev/null || true
+wait "$SPID" "$P2PID" "$P2CPID" 2>/dev/null || true
+note "post-call ccci: $(cat /sys/kernel/ccci/boot)"
+note "done"

@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Send an arbitrary SMS (ASCII or Cyrillic/Unicode) via md1d at.sock.
+
+Uses atd's SOH protocol: "<timeout_ms>\t<listen_ms>\tAT+CMGS=...\x01<body>\n".
+ASCII messages use text mode (AT+CMGF=1, GSM); non-ASCII messages use PDU
+mode (AT+CMGF=0, UCS-2 / DCS=0x08).
+
+Usage: x676b-sms-send <number> <text>
+"""
+import socket
+import sys
+
+SOCK = "/run/md1d/at.sock"
+
+
+def at_cmd(cmd, body=None, timeout_ms=20000, listen_ms=0):
+    payload = f"{timeout_ms}\t{listen_ms}\t{cmd}"
+    if body is not None:
+        payload += "\x01" + body
+    payload += "\n"
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout_ms / 1000.0 + listen_ms / 1000.0 + 5.0)
+    try:
+        s.connect(SOCK)
+        s.sendall(payload.encode("utf-8"))
+        chunks = []
+        while True:
+            d = s.recv(4096)
+            if not d:
+                break
+            chunks.append(d)
+        return b"".join(chunks).decode("utf-8", "replace")
+    finally:
+        s.close()
+
+
+def encode_semi_octets(digits):
+    if len(digits) % 2 == 1:
+        digits += "F"
+    out = []
+    for i in range(0, len(digits), 2):
+        out.append(digits[i + 1] + digits[i])
+    return "".join(out)
+
+
+def build_ucs2_pdu(number, text):
+    num = number.strip()
+    if num.startswith("+"):
+        toa = "91"
+        digits = num[1:]
+    else:
+        toa = "81"
+        digits = num
+    digits = "".join(c for c in digits if c.isdigit())
+    da_len = f"{len(digits):02X}"
+    da_bcd = encode_semi_octets(digits)
+    ud = text.encode("utf-16-be")
+    if len(ud) > 140:
+        raise ValueError(f"UCS-2 message too long ({len(ud)} bytes, max 140)")
+    udl = f"{len(ud):02X}"
+    # SMS-SUBMIT (0x01), MR=00, DA, PID=00, DCS=08 (UCS-2), UDL, UD
+    tpdu = f"0100{da_len}{toa}{da_bcd}0008{udl}{ud.hex().upper()}"
+    tpdu_len = len(tpdu) // 2
+    # Prefix 00 = use default SMSC from SIM
+    return tpdu_len, "00" + tpdu
+
+
+def main():
+    if len(sys.argv) < 3:
+        print(f"usage: {sys.argv[0]} <number> <text>", file=sys.stderr)
+        return 2
+    number = sys.argv[1]
+    text = " ".join(sys.argv[2:])
+    is_ascii = all(ord(c) < 128 for c in text)
+
+    if is_ascii:
+        r = at_cmd("AT+CMGF=1", timeout_ms=5000)
+        if "OK" not in r:
+            print(r, file=sys.stderr)
+            return 1
+        at_cmd('AT+CSCS="GSM"', timeout_ms=5000)
+        r = at_cmd(f'AT+CMGS="{number}"', body=text, timeout_ms=25000, listen_ms=1000)
+    else:
+        tpdu_len, pdu = build_ucs2_pdu(number, text)
+        r = at_cmd("AT+CMGF=0", timeout_ms=5000)
+        if "OK" not in r:
+            print(r, file=sys.stderr)
+            return 1
+        r = at_cmd(f"AT+CMGS={tpdu_len}", body=pdu, timeout_ms=25000, listen_ms=1000)
+
+    print(r.strip())
+    return 0 if ("+CMGS:" in r and "OK" in r) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
