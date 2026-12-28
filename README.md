@@ -32,7 +32,7 @@ modem firmware, `md1d` and device audio profile separately.
 | Component | Requirements |
 | --- | --- |
 | System | Linux with CCCI and CCMNI, systemd, Python 3.12+, Bash, iproute2 |
-| Modem | `md1d` with an AT socket, URC events and SMS body support |
+| Modem | [`md1d`](https://github.com/mnnoee/md1d_mt6789) with an AT socket, URC events and SMS body support |
 | VoLTE | SIM provisioned for VoLTE, IPv6 SLAAC, network namespaces, XFRM ESP |
 | VoLTE audio | alsa-utils, a UCM2 profile for `mt6789mt6366` with `VoiceCall` and `Earpiece`, [AMR-WB libraries](volte/IMS.md) |
 | CS calls | `pcm2ctl`, `speechd`, `x676b-sph-param` |

@@ -33,7 +33,7 @@ AMR-WB. Доступны также звонки через сеть с комм
 | Компонент | Что потребуется |
 | --- | --- |
 | Система | Linux с CCCI и CCMNI, systemd, Python 3.12+, Bash, iproute2 |
-| Модем | `md1d` с AT-сокетом, событиями URC и поддержкой передачи тела SMS |
+| Модем | [`md1d`](https://github.com/mnnoee/md1d_mt6789) с AT-сокетом, событиями URC и поддержкой передачи тела SMS |
 | VoLTE | SIM с подключённой услугой, IPv6 SLAAC, сетевые пространства имён, XFRM ESP |
 | Звук VoLTE | alsa-utils, UCM2 для `mt6789mt6366` с `VoiceCall` и `Earpiece`, [библиотеки AMR-WB](volte/IMS.ru.md) |
 | Звонки CS | `pcm2ctl`, `speechd`, `x676b-sph-param` |
