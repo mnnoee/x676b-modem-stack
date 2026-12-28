@@ -1,6 +1,8 @@
 import contextlib
 import io
 import runpy
+import socket
+import tempfile
 import subprocess
 import sys
 import unittest
@@ -83,7 +85,6 @@ class CLI(unittest.TestCase):
     def test_commands(self):
         for args, target in [
             ("sms list --all", "x676b-sms-list"),
-            ("call dial +123456789", "x676b-imsctl"),
             ("call answer --cs", "x676b-incall"),
             ("call dial 123 --cs", "x676b-outcall"),
             ("data ping ya.ru", "ip"),
@@ -98,6 +99,72 @@ class CLI(unittest.TestCase):
                     self.assertEqual(
                         execute.call_args.args[1][1:5], ["netns", "exec", "lte", "ping"]
                     )
+
+
+class IMSControl(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.status = root / "status"
+        self.call = root / "call"
+        self.enterContext(
+            patch.dict(cli["main"].__globals__, IMS=self.status, CALL=self.call)
+        )
+        self.server = self.enterContext(
+            socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        )
+        self.server.bind(str(root / "control"))
+        self.server.settimeout(0.5)
+        self.status.write_text('{"state":"REGISTERED"}')
+        self.call.write_text("call_state=RINGING\nbearer=ims\nlast_urc=private\n")
+
+    def command(self, *args):
+        with patch.object(sys, "argv", ["x676b-modem", "call", *args]):
+            return cli["main"]()
+
+    def test_status(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.command("status"), 0)
+        self.assertEqual(
+            out.getvalue(), '{"state":"REGISTERED"}\ncall_state=RINGING\nbearer=ims\n'
+        )
+
+    def test_commands(self):
+        for verb in ("answer", "busy", "reject"):
+            self.assertEqual(self.command(verb), 0)
+            self.assertEqual(self.server.recv(64), verb.encode())
+        self.status.write_text('{"state":"RE_REGISTERING"}')
+        self.call.write_text("call_state=IDLE\n")
+        self.command("dial", "+12025550123")
+        self.assertEqual(self.server.recv(64), b"dial +12025550123")
+        self.status.unlink()
+        self.command("hangup")
+        self.assertEqual(self.server.recv(64), b"hangup")
+
+    def test_invalid_commands_send_nothing(self):
+        def refused(*args):
+            with (
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as exc,
+            ):
+                self.command(*args)
+            self.assertEqual(exc.exception.code, 2)
+
+        refused("dial", "+12025550123")
+        refused("dial")
+        refused("answer", "123")
+        self.call.write_text("call_state=IDLE\n")
+        refused("dial", "123456789")
+        refused("dial", "+123")
+        refused("answer")
+        self.call.write_text("call_state=RINGING\nbearer=cs\n")
+        refused("busy")
+        self.status.write_text('{"state":"BACKOFF"}')
+        self.call.write_text("call_state=IDLE\n")
+        refused("dial", "+12025550123")
+        self.server.setblocking(False)
+        with self.assertRaises(BlockingIOError):
+            self.server.recv(64)
 
 
 class AsyncUSSD(unittest.IsolatedAsyncioTestCase):

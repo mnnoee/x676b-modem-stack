@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 
@@ -61,6 +62,37 @@ def status():
             if k in call
         },
     }
+
+
+def ims_call(action, destination, parser):
+    if action == "status":
+        print(IMS.read_text().strip())
+        for line in CALL.read_text().splitlines():
+            if not line.startswith("last_urc="):
+                print(line)
+        return 0
+
+    if destination and not re.fullmatch(r"\+[0-9]{7,15}", destination):
+        parser.error("VoLTE requires + followed by 7-15 digits")
+    # Allow hangup even if registration was lost during a call.
+    if action != "hangup":
+        try:
+            state = json.loads(IMS.read_text()).get("state")
+        except FileNotFoundError:
+            state = "OFFLINE"
+        if state not in ("REGISTERED", "RE_REGISTERING"):
+            parser.error("IMS is not registered")
+        call = fields(CALL)
+        if action == "dial":
+            if call.get("call_state") != "IDLE":
+                parser.error("line busy or unavailable")
+        elif call.get("call_state") != "RINGING" or call.get("bearer") != "ims":
+            parser.error("no incoming IMS call")
+
+    command = f"{action} {destination}" if destination else action
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as control:
+        control.sendto(command.encode(), str(IMS.with_name("control")))
+    return 0
 
 
 async def query_ussd(code, log="/var/log/md1/urc.log"):
@@ -134,7 +166,9 @@ def main():
     call.add_argument(
         "verb", choices=["dial", "answer", "reject", "busy", "hangup", "status"]
     )
-    call.add_argument("number", type=number, nargs="?")
+    call.add_argument(
+        "number", type=number, nargs="?", help="dial only, + and 7-15 digits for VoLTE"
+    )
     call.add_argument("--cs", action="store_true", help="use existing CS audio scripts")
     call.add_argument("--seconds", type=int, help="CS dial duration or incoming wait")
     sms = sub.add_parser("sms", help="read the md1d journal or send a message")
@@ -207,9 +241,7 @@ def main():
         else:
             if args.seconds is not None:
                 parser.error("--seconds requires --cs")
-            cmd = [ROOT / "volte/x676b-imsctl", args.verb]
-            if args.number:
-                cmd.append(args.number)
+            return ims_call(args.verb, args.number, call)
     if args.action == "data":
         if args.verb == "status":
             if args.host:
