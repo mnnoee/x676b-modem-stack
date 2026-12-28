@@ -1,0 +1,40 @@
+#!/usr/bin/python3
+import argparse
+import re
+import json
+import socket
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument(
+    "action", choices=("answer", "busy", "reject", "hangup", "status", "dial")
+)
+parser.add_argument("number", nargs="?")
+args = parser.parse_args()
+if args.action == "status":
+    print(Path("/run/imsd/status").read_text().strip())
+    for line in Path("/run/md1d/call").read_text().splitlines():
+        if not line.startswith("last_urc="):
+            print(line)
+else:
+    if (args.action == "dial") != bool(args.number):
+        parser.error("dial requires an E.164 number")
+    if args.number and not re.fullmatch(r"\+[0-9]{7,15}", args.number):
+        parser.error("expected + and 7-15 digits")
+    if args.action != "hangup":
+        if json.loads(Path("/run/imsd/status").read_text())["state"] not in (
+            "REGISTERED",
+            "RE_REGISTERING",
+        ):
+            parser.error("IMS is not registered")
+        state = Path("/run/md1d/call").read_text().splitlines()
+        if args.action == "dial" and "call_state=IDLE" not in state:
+            parser.error("line busy")
+        if args.action != "dial" and not {"call_state=RINGING", "bearer=ims"}.issubset(
+            state
+        ):
+            parser.error("no incoming IMS call")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+        s.sendto(
+            (args.action + " " + (args.number or "")).encode(), "/run/imsd/control"
+        )

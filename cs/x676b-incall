@@ -5,6 +5,7 @@
 # Usage: x676b-incall [wait_seconds] [rate] [ch] [dl_gain]
 #   wait_seconds: how long to wait for RING/INCOMING (default 60s)
 set -u
+umask 077
 WAIT=${1:-60}
 RATE=${2:-8000}
 CH=${3:-2}
@@ -18,9 +19,9 @@ note "waiting for incoming call (up to ${WAIT}s, ${RATE} Hz ${CH} ch)"
 ringing=0
 for _ in $(seq 1 $((WAIT * 2))); do
     st=$(sed -n 's/^call_state=//p' /run/md1d/call 2>/dev/null)
+    if grep -qx bearer=ims /run/md1d/call; then st=IMS; fi
     if [ "$st" = "INCOMING" ] || [ "$st" = "RINGING" ] || [ "$st" = "ALERTING" ]; then
-        caller=$(sed -n 's/^caller=//p' /run/md1d/call 2>/dev/null)
-        note "incoming call detected (state=$st caller=${caller:-unknown})"
+        note "incoming call detected (state=$st)"
         ringing=1
         break
     fi
@@ -32,6 +33,7 @@ if [ "$ringing" = 0 ]; then
     exit 1
 fi
 
+grep -qx bearer=ims /run/md1d/call && exit 1
 note "answering with ATA"
 md1d at ATA >>"$LOG" 2>&1
 

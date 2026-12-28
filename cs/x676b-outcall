@@ -1,7 +1,7 @@
 #!/bin/bash
 # x676b-outcall — outgoing voice call on Infinix X676B (Linux 7.4, MD1 native).
 #
-# Verified clean full-duplex configuration (2026-12-27):
+# Full-duplex configuration:
 #   - PCM_2 hostless at 8000 Hz, 2 ch (avoids 4-slot AFIFO repeat at 32/48 kHz
 #     and avoids kernel DIE seen at 16000 Hz, 1 ch + speechd voice 0 1).
 #   - RCV Mux = "Voice Playback", Handset Volume = 4 (-6 dB earpiece safety),
@@ -11,6 +11,8 @@
 #
 # Usage: x676b-outcall <number> [seconds] [rate] [ch] [dl_gain]
 set -u
+umask 077
+grep -qx bearer=ims /run/md1d/call && { echo "IMS call in progress" >&2; exit 1; }
 NUM=${1:?usage: x676b-outcall <number> [seconds] [rate] [ch] [dl_gain]}
 DUR=${2:-20}
 RATE=${3:-8000}
@@ -20,9 +22,9 @@ LOG=/var/log/x676b-outcall.log
 : >"$LOG"
 
 note() { echo "$(date '+%H:%M:%S') $*" | tee -a "$LOG"; }
-note "dial $NUM (full-duplex, ${RATE} Hz ${CH} ch, dl_gain=${DLGAIN}, ${DUR}s)"
+note "dial (full-duplex, ${RATE} Hz ${CH} ch, dl_gain=${DLGAIN}, ${DUR}s)"
 
-md1d at "ATD$NUM;" >>"$LOG" 2>&1
+md1d at "ATD$NUM;" >/dev/null 2>&1
 
 note "waiting for call_state=ACTIVE (up to 45s)"
 answered=0

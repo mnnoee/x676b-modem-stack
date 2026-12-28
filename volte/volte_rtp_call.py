@@ -6,6 +6,7 @@ Zero Android blobs, zero extra packages required!
 Usage: volte_rtp_call.py <number_e164> [call_seconds]
 """
 import base64
+import os
 import ctypes
 import re
 import select
@@ -18,6 +19,7 @@ import time
 import uuid
 
 from volte_register import (
+    run_probe,
     UE_PORT_C, UE_PORT_S, UE_SPI_C, UE_SPI_S,
     at, dec_v6_dotted, dec_v6_hex_bytes, digest_aka_response,
     get_imei_urn, parse_sec_server, setup_xfrm, sh, sim_aka_auth,
@@ -299,13 +301,15 @@ print(f"RTP_STATS codec={{'AMR-WB' if is_wb else 'AMR-NB'}} oa={{oa}} rx={{rx_cn
 """
 
 
-def run_in_ims(py_code, path="/var/tmp/volte_ims_rtp_worker.py"):
+def run_in_ims(py_code, path="volte_ims_rtp_worker.py"):
     with open(path, "w") as f:
         f.write(py_code)
     return sh(f"ip netns exec ims python3 {path}")
 
 
 def main():
+    if os.path.exists("/run/imsd/status"):
+        sys.exit("IMS service owns CID 2. Use x676b-modem instead.")
     if len(sys.argv) < 2:
         print(f"usage: {sys.argv[0]} <number_e164> [call_seconds]", file=sys.stderr)
         return 2
@@ -366,7 +370,6 @@ def main():
             ue_ip = gm.group(1)
             break
         time.sleep(0.5)
-    print(f"IMS if={ifname} UE={ue_ip} P-CSCF={pcscf}")
     if not ue_ip:
         at("AT+CGACT=0,2", 5000)
         at("AT+ERAT=6", 10000)
@@ -395,14 +398,14 @@ def main():
             f"Expires: 600000\r\n"
             f"Content-Length: 0\r\n\r\n"
         )
-        with open("/var/tmp/vr_reg1.bin", "wb") as f:
+        with open("vr_reg1.bin", "wb") as f:
             f.write(reg1.encode())
         rx1 = run_in_ims(f"""
 import socket
 s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
 s.settimeout(8.0)
 s.bind(("{ue_ip}", 5060))
-s.sendto(open("/var/tmp/vr_reg1.bin", "rb").read(), ("{pcscf}", 5060))
+s.sendto(open("vr_reg1.bin", "rb").read(), ("{pcscf}", 5060))
 print(s.recvfrom(4096)[0].decode("utf-8", "replace"))
 s.close()
 """)
@@ -438,9 +441,9 @@ s.close()
             f"Content-Length: 0\r\n\r\n"
         )
         sdp = build_sdp(ue_ip, 40000)
-        with open("/var/tmp/vr_reg2.bin", "wb") as f:
+        with open("vr_reg2.bin", "wb") as f:
             f.write(reg2.encode())
-        with open("/var/tmp/vr_sdp.bin", "wb") as f:
+        with open("vr_sdp.bin", "wb") as f:
             f.write(sdp.encode())
 
         # Setup ALSA before INVITE answers
@@ -479,7 +482,7 @@ def wait_rx(timeout):
         sock.recvfrom(8192)[0].decode("utf-8", "replace") for sock in r
     ]
 
-s_tx.sendto(open("/var/tmp/vr_reg2.bin", "rb").read(), (PCSCF, PC_PORT_S))
+s_tx.sendto(open("vr_reg2.bin", "rb").read(), (PCSCF, PC_PORT_S))
 reg_ok = None
 for _ in range(5):
     for msg in wait_rx(3.0):
@@ -497,7 +500,7 @@ routes = re.findall(r"^Service-Route:\\s*(.+)$", unfolded, re.I | re.M)
 p_assoc = re.findall(r"^P-Associated-URI:\\s*(<[^>]+>)", unfolded, re.I | re.M)
 from_uri = p_assoc[0] if p_assoc else f"<sip:{{IMSI}}@{{DOMAIN}}>"
 route_hdrs = "".join(f"Route: {{rt.strip()}}\\r\\n" for rt in routes)
-sdp_bytes = open("/var/tmp/vr_sdp.bin", "rb").read()
+sdp_bytes = open("vr_sdp.bin", "rb").read()
 req_uri = f"tel:{{CALLEE}}"
 inv = (
     f"INVITE {{req_uri}} SIP/2.0\\r\\n"
@@ -522,7 +525,7 @@ inv = (
     f"Content-Length: {{len(sdp_bytes)}}\\r\\n\\r\\n"
 ).encode() + sdp_bytes
 s_tx.sendto(inv, (PCSCF, PC_PORT_S))
-print("INVITE_SENT", req_uri)
+print("INVITE_SENT")
 
 end = time.time() + 30
 to_hdr = f"<{{req_uri}}>"
@@ -530,7 +533,7 @@ ans_msg = None
 while time.time() < end:
     for msg in wait_rx(1.0):
         first = msg.splitlines()[0] if msg else ""
-        print("RX:", first)
+        print("RX", first[8:11] if first.startswith("SIP/2.0 ") else "unknown")
         u = re.sub(r"\\r?\\n[ \\t]+", " ", msg)
         tm = re.search(r"^To:\\s*(.+)$", u, re.I | re.M)
         if tm:
@@ -550,8 +553,8 @@ while time.time() < end:
             ).encode()
             s_tx.sendto(ack, (PCSCF, PC_PORT_S))
             print("ACK_SENT")
-            open("/var/tmp/vr_ans.txt", "w").write(msg)
-            open("/var/tmp/vr_bye.bin", "wb").write((
+            open("vr_ans.txt", "w").write(msg)
+            open("vr_bye.bin", "wb").write((
                 f"BYE {{req_uri}} SIP/2.0\\r\\n"
                 f"Via: SIP/2.0/UDP [{{UE_IP}}]:{{UE_PORT_S}};branch=z9hG4bK-{{uuid.uuid4().hex[:12]}};rport\\r\\n"
                 f"Max-Forwards: 70\\r\\n"
@@ -574,11 +577,10 @@ s_rx.close()
         print(run_in_ims(sig_code))
 
         try:
-            ans_msg = open("/var/tmp/vr_ans.txt").read()
+            ans_msg = open("vr_ans.txt").read()
         except FileNotFoundError:
             return 3
         rem = parse_remote_sdp(ans_msg)
-        print("REMOTE_SDP:", rem)
         if not rem:
             return 4
 
@@ -586,7 +588,7 @@ s_rx.close()
         print(run_in_ims(rtp_bridge_script(
             ue_ip, 40000, rem["ip"], rem["port"],
             rem["pt"], rem["codec"], rem["rate"], rem["octet_align"], call_sec,
-        ), path="/var/tmp/rtp_bridge.py"))
+        ), path="rtp_bridge.py"))
 
         # Send BYE
         bye_code = f"""
@@ -594,7 +596,7 @@ import socket
 s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
 s.settimeout(3.0)
 s.bind(("{ue_ip}", {UE_PORT_C}))
-s.sendto(open("/var/tmp/vr_bye.bin", "rb").read(), ("{pcscf}", {sec_srv['port-s']}))
+s.sendto(open("vr_bye.bin", "rb").read(), ("{pcscf}", {sec_srv['port-s']}))
 print("BYE_SENT")
 s.close()
 """
@@ -608,4 +610,4 @@ s.close()
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_probe(main))

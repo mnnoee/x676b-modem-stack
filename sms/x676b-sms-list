@@ -1,68 +1,89 @@
 #!/usr/bin/env python3
-"""Parse and display incoming +CMT SMS messages from /var/log/md1/urc.log."""
+"""Read md1d's incoming SMS journal without changing SIM read flags."""
+
+import argparse
 import os
 import re
 import sys
+from pathlib import Path
+from pdu import Message, combine, deliver, header
 
 URC_LOG = os.environ.get("MD1D_URC_LOG", "/var/log/md1/urc.log")
-CMT_RE = re.compile(r'^\[(\d+)\]\s+\+CMT:\s+"([^"]*)"\s*,\s*[^,]*,\s*"([^"]*)"')
-HEX_RE = re.compile(r"^[0-9A-Fa-f]+$")
+CMT = re.compile(r"^\[(\d+)\]\s+\+CMT:\s*(.*)")
+TEXT = re.compile(r'^"([^"]*)"\s*,\s*[^,]*,\s*"([^"]*)"')
+PDU = re.compile(r'(?:"[^"]*")?\s*,\s*(\d+)\s*')
+BODY = re.compile(r"^\[\d+\]\s(.*)")
 
 
-def decode_body(raw):
-    s = raw.strip()
-    if len(s) >= 4 and len(s) % 2 == 0 and HEX_RE.match(s):
-        b = bytes.fromhex(s)
-        # Concatenated SMS UDH: 05 00 03 <ref> <total> <seq>
-        note = ""
-        if len(b) >= 6 and b[0] == 0x05 and b[1] == 0x00 and b[2] == 0x03:
-            note = f"[part {b[5]}/{b[4]} ref={b[3]:02x}] "
-            b = b[6:]
-        elif len(b) >= 7 and b[0] == 0x06 and b[1] == 0x08 and b[2] == 0x04:
-            note = f"[part {b[6]}/{b[5]} ref={b[3]:02x}{b[4]:02x}] "
-            b = b[7:]
+def text_body(raw):
+    if not re.fullmatch(r"(?:[\da-fA-F]{2}){2,}", raw):
+        return raw, None
+    data = bytes.fromhex(raw)
+    size, part = 0, None
+    if data.startswith((b"\x05\x00\x03", b"\x06\x08\x04")):
+        size, part = header(data)
+    if not part and not re.search(r"(?:00|04)[0-9a-fA-F]{2}", raw):
+        return raw, None
+    try:
+        return data[size:].decode("utf-16-be"), part
+    except UnicodeError:
+        return raw, None
+
+
+def read(lines):
+    messages = []
+    count = bad = 0
+    for i, line in enumerate(lines):
+        match = CMT.match(line)
+        if not match:
+            continue
+        count += 1
+        stamp = int(match[1])
         try:
-            return note + b.decode("utf-16-be")
-        except UnicodeDecodeError:
-            return raw
-    return raw
+            body = BODY.match(lines[i + 1])
+            if not body or CMT.match(lines[i + 1]):
+                raise ValueError
+            if pdu := PDU.fullmatch(match[2]):
+                msg = deliver(stamp, body[1], int(pdu[1]))
+            elif text := TEXT.match(match[2]):
+                msg = Message(stamp, text[2], text[1], *text_body(body[1]))
+            else:
+                raise ValueError
+            messages.append(msg)
+        except (ValueError, IndexError):
+            bad += 1
+    return combine(messages), count, bad
 
 
-def decode_sender(sender):
-    # Sometimes MTK sends UCS2/packed alpha sender inside quotes
-    return sender
+def clean(text):
+    return "".join(ch if ch.isprintable() else " " for ch in text)
 
 
 def main():
-    limit = int(sys.argv[1]) if len(sys.argv) > 1 else 20
-    if not os.path.exists(URC_LOG):
-        print(f"No URC log at {URC_LOG}", file=sys.stderr)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("limit", nargs="?", type=int, default=20)
+    parser.add_argument("--all", action="store_true")
+    parser.add_argument("--summary", action="store_true")
+    args = parser.parse_args()
+    if args.limit < 0:
+        parser.error("negative limit")
+    try:
+        lines = Path(URC_LOG).read_text(errors="replace").splitlines()
+    except OSError as e:
+        print(e, file=sys.stderr)
         return 1
-    with open(URC_LOG, "r", errors="replace") as f:
-        lines = [ln.rstrip("\r\n") for ln in f]
-
-    msgs = []
-    i = 0
-    while i < len(lines):
-        m = CMT_RE.match(lines[i])
-        if m:
-            ts, sender, date = m.group(1), decode_sender(m.group(2)), m.group(3)
-            body = ""
-            if i + 1 < len(lines):
-                bm = re.match(r"^\[\d+\]\s+(.*)$", lines[i + 1])
-                if bm and not bm.group(1).startswith("+"):
-                    body = decode_body(bm.group(1))
-                    i += 1
-            msgs.append((date, sender, body))
-        i += 1
-
-    if not msgs:
-        print("No incoming SMS found.")
-        return 0
-    for date, sender, body in msgs[-limit:]:
-        print(f"[{date}] {sender}: {body}")
-    return 0
+    messages, count, bad = read(lines)
+    if args.summary or bad or not messages:
+        print(
+            f"events={count} messages={len(messages)} incomplete={sum(bool(m.part) for m in messages)} errors={bad}",
+            file=sys.stderr if bad else sys.stdout,
+        )
+    if not args.summary:
+        for msg in messages[-(0 if args.all else args.limit) :]:
+            part = f"[part {msg.part[2]}/{msg.part[1]}] " if msg.part else ""
+            print(clean(f"[{msg.date}] {msg.sender}: {part}{msg.body}"))
+    return int(bool(bad))
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

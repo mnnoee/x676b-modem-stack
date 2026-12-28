@@ -7,6 +7,7 @@ CANCEL/BYE cleanly.
 Usage: volte_call.py <number_e164> [ring_or_hold_sec]
 """
 import base64
+import os
 import hashlib
 import re
 import select
@@ -17,6 +18,7 @@ import time
 import uuid
 
 from volte_register import (
+    run_probe,
     UE_PORT_C, UE_PORT_S, UE_SPI_C, UE_SPI_S,
     at, dec_v6_dotted, dec_v6_hex_bytes, digest_aka_response,
     get_imei_urn, parse_sec_server, setup_xfrm, sh, sim_aka_auth,
@@ -59,13 +61,15 @@ def build_sdp(ue_ip, rtp_port=40000):
 
 
 def run_in_ims(py_code):
-    path = "/var/tmp/volte_ims_worker.py"
+    path = "volte_ims_worker.py"
     with open(path, "w") as f:
         f.write(py_code)
     return sh(f"ip netns exec ims python3 {path}")
 
 
 def main():
+    if os.path.exists("/run/imsd/status"):
+        sys.exit("IMS service owns CID 2. Use x676b-modem instead.")
     if len(sys.argv) < 2:
         print(f"usage: {sys.argv[0]} <number_e164> [hold_sec]", file=sys.stderr)
         return 2
@@ -127,7 +131,6 @@ def main():
             ue_ip = gm.group(1)
             break
         time.sleep(0.5)
-    print(f"IMS if={ifname} UE={ue_ip} P-CSCF={pcscf}")
     if not ue_ip:
         at("AT+CGACT=0,2", 5000)
         at("AT+ERAT=6", 10000)
@@ -156,19 +159,19 @@ def main():
             f"Expires: 600000\r\n"
             f"Content-Length: 0\r\n\r\n"
         )
-        with open("/var/tmp/v_reg1.bin", "wb") as f:
+        with open("v_reg1.bin", "wb") as f:
             f.write(reg1.encode())
         rx1 = run_in_ims(f"""
 import socket
 s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
 s.settimeout(8.0)
 s.bind(("{ue_ip}", 5060))
-s.sendto(open("/var/tmp/v_reg1.bin", "rb").read(), ("{pcscf}", 5060))
+s.sendto(open("v_reg1.bin", "rb").read(), ("{pcscf}", 5060))
 print(s.recvfrom(4096)[0].decode("utf-8", "replace"))
 s.close()
 """)
         if "401 Unauthorized" not in rx1:
-            print("REG1 failed:\n", rx1)
+            print("REG1 failed")
             return 3
         h1 = parse_headers(rx1)
         nonce_b64 = re.search(r'nonce="([^"]+)"', h1["www-authenticate"][0]).group(1)
@@ -178,7 +181,7 @@ s.close()
         raw_nonce = base64.b64decode(nonce_b64)
         status, aka_data = sim_aka_auth(raw_nonce[:16], raw_nonce[16:32])
         if status != "ok":
-            print("AKA failed:", status, aka_data.hex())
+            print("AKA failed", status)
             return 4
         res_b, ck_b, ik_b = aka_data
         cnonce = uuid.uuid4().hex[:8]
@@ -211,9 +214,9 @@ s.close()
         inv_tag = uuid.uuid4().hex[:8]
         inv_branch = "z9hG4bK-" + uuid.uuid4().hex[:12]
 
-        with open("/var/tmp/v_reg2.bin", "wb") as f:
+        with open("v_reg2.bin", "wb") as f:
             f.write(reg2.encode())
-        with open("/var/tmp/v_sdp.bin", "wb") as f:
+        with open("v_sdp.bin", "wb") as f:
             f.write(sdp.encode())
 
         worker = f"""
@@ -248,12 +251,11 @@ def wait_rx(timeout):
         out.append((addr, data.decode("utf-8", "replace")))
     return out
 
-s_tx.sendto(open("/var/tmp/v_reg2.bin", "rb").read(), (PCSCF, PC_PORT_S))
+s_tx.sendto(open("v_reg2.bin", "rb").read(), (PCSCF, PC_PORT_S))
 reg_ok = None
 for _ in range(5):
     for addr, msg in wait_rx(3.0):
-        print("=== REG2 RX from", addr, "===")
-        print(msg.strip())
+        print("REG2 response")
         if msg.startswith("SIP/2.0 200 OK"):
             reg_ok = msg
             break
@@ -269,7 +271,7 @@ routes = re.findall(r"^Service-Route:\\s*(.+)$", unfolded, re.I | re.M)
 p_assoc = re.findall(r"^P-Associated-URI:\\s*(<[^>]+>)", unfolded, re.I | re.M)
 from_uri = p_assoc[0] if p_assoc else f"<sip:{{IMSI}}@{{DOMAIN}}>"
 route_hdrs = "".join(f"Route: {{rt.strip()}}\\r\\n" for rt in routes)
-sdp_bytes = open("/var/tmp/v_sdp.bin", "rb").read()
+sdp_bytes = open("v_sdp.bin", "rb").read()
 req_uri = f"tel:{{CALLEE}}"
 inv = (
     f"INVITE {{req_uri}} SIP/2.0\\r\\n"
@@ -294,7 +296,7 @@ inv = (
     f"Content-Length: {{len(sdp_bytes)}}\\r\\n\\r\\n"
 ).encode() + sdp_bytes
 
-print(f"=== SENDING SIP INVITE {{req_uri}} -> [{{PCSCF}}]:{{PC_PORT_S}} ===")
+print("Sending INVITE")
 s_tx.sendto(inv, (PCSCF, PC_PORT_S))
 
 end = time.time() + HOLD_SEC
@@ -304,8 +306,7 @@ cseq_bye = 2
 while time.time() < end:
     for addr, msg in wait_rx(min(1.0, end - time.time())):
         first = msg.splitlines()[0] if msg else ""
-        print(f"=== INV RX ({{time.strftime('%H:%M:%S')}}) from {{addr}}: {{first}} ===")
-        print(msg.strip())
+        print("INVITE response", first[8:11] if first.startswith("SIP/2.0 ") else "unknown")
         u = re.sub(r"\\r?\\n[ \\t]+", " ", msg)
         tm = re.search(r"^To:\\s*(.+)$", u, re.I | re.M)
         if tm:
@@ -373,7 +374,7 @@ else:
 
 for _ in range(2):
     for addr, msg in wait_rx(1.5):
-        print("=== FINAL RX ===", msg.splitlines()[0] if msg else "")
+        print("Final response received")
 s_tx.close()
 s_rx.close()
 """
@@ -386,4 +387,4 @@ s_rx.close()
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_probe(main))

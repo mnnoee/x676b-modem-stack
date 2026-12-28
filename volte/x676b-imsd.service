@@ -1,0 +1,18 @@
+[Unit]
+Description=X676B native IMS
+After=x676b-modem.service x676b-data.service
+Wants=x676b-modem.service
+
+[Service]
+RuntimeDirectory=imsd
+RuntimeDirectoryPreserve=restart
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/bin/x676b-modem imsd
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=40
+
+[Install]
+WantedBy=multi-user.target

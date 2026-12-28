@@ -7,6 +7,7 @@ mode (AT+CMGF=0, UCS-2 / DCS=0x08).
 
 Usage: x676b-sms-send <number> <text>
 """
+import re
 import socket
 import sys
 
@@ -71,6 +72,9 @@ def main():
         return 2
     number = sys.argv[1]
     text = " ".join(sys.argv[2:])
+    if not re.fullmatch(r"\+?[0-9]{1,15}", number) or not text.isprintable():
+        print("Invalid destination or SMS text", file=sys.stderr)
+        return 2
     is_ascii = all(ord(c) < 128 for c in text)
 
     if is_ascii:

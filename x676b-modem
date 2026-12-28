@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""X676B modem, voice calls, messages and LTE diagnostics."""
+
+import argparse
+import asyncio
+import fcntl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent
+IMS = Path("/run/imsd/status")
+CALL = Path("/run/md1d/call")
+MODEM = Path("/run/md1d/status")
+
+
+def number(value):
+    if not re.fullmatch(r"\+?[0-9]{1,15}", value):
+        raise argparse.ArgumentTypeError("expected phone number")
+    return value
+
+
+def host(value):
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        pass
+    if len(value) > 253 or not all(
+        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", part)
+        for part in value.split(".")
+    ):
+        raise argparse.ArgumentTypeError("expected DNS name or IP address")
+    return value
+
+
+def fields(path):
+    try:
+        return dict(
+            ln.split("=", 1) for ln in path.read_text().splitlines() if "=" in ln
+        )
+    except FileNotFoundError:
+        return {}
+
+
+def status():
+    try:
+        ims = json.loads(IMS.read_text())
+    except FileNotFoundError:
+        ims = {"state": "OFFLINE"}
+    call = fields(CALL)
+    return {
+        "md1": fields(MODEM).get("state_name", "OFFLINE"),
+        "ims": ims,
+        "call": {
+            k: call[k]
+            for k in ("call_state", "bearer", "caller", "speech")
+            if k in call
+        },
+    }
+
+
+async def query_ussd(code, log="/var/log/md1/urc.log"):
+    from volte.urc import Journal
+
+    loop = asyncio.get_running_loop()
+    reply = loop.create_future()
+
+    def receive(line):
+        if not reply.done() and (m := re.match(rb"^\[\d+\]\s+(\+CUSD:.*)", line)):
+            reply.set_result(m[1].decode(errors="replace"))
+
+    # Subscribe before submission. Never re-send a potentially billable code.
+    watch = Journal(loop, receive, log)
+    try:
+        result = subprocess.run(
+            ["md1d", "at", "-t", "18000", "-l", "1000", f'AT+CUSD=1,"{code}",15'],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=24,
+        )
+        if re.search(r"^\+CUSD:", result.stdout, re.M):
+            return result.stdout
+        if result.returncode or "OK" not in result.stdout.splitlines():
+            raise ValueError("md1d rejected USSD request")
+        return await asyncio.wait_for(reply, 25)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise ValueError("USSD timed out; request may have been submitted") from None
+    finally:
+        watch.close()
+
+
+def ussd(code, summary):
+    if not re.fullmatch(r"[*#][0-9*#]{1,158}#", code):
+        raise ValueError("expected USSD code such as *100#")
+    with (MODEM.parent / "ussd.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        reply = asyncio.run(query_ussd(code))
+    return show_ussd(reply, summary)
+
+
+def show_ussd(reply, summary):
+    match = re.search(
+        r'^\+CUSD:\s*(\d+)(?:,\s*"(.*?)"\s*(?:,\s*(\d+))?)?\s*$',
+        reply,
+        re.M | re.S,
+    )
+    if not match:
+        raise ValueError("no +CUSD response; check network and md1d")
+    state, body, dcs = match.groups()
+    if body and dcs in ("72", "8") and re.fullmatch(r"(?:[0-9a-fA-F]{4})+", body):
+        body = bytes.fromhex(body).decode("utf-16-be", errors="replace")
+    # Network termination (2) may carry the final result, including an SMS notification.
+    if body and summary:
+        print(f"decoded={len(body)} chars")
+    print(f"CUSD={state} DCS={dcs} reply={bool(body)}")
+    if body and not summary:
+        print("".join(c if c.isprintable() or c == "\n" else " " for c in body))
+    return int(state not in ("0", "1", "2") or not body)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("status", help="MD1, IMS and call state (JSON)")
+    sub.add_parser("imsd", help="run IMS daemon under systemd")
+    ims = sub.add_parser("ims", help="manage x676b-imsd")
+    ims.add_argument("verb", choices=["status", "start", "stop", "restart", "logs"])
+    call = sub.add_parser("call", help="IMS by default, explicit CS for dial or answer")
+    call.add_argument(
+        "verb", choices=["dial", "answer", "reject", "busy", "hangup", "status"]
+    )
+    call.add_argument("number", type=number, nargs="?")
+    call.add_argument("--cs", action="store_true", help="use existing CS audio scripts")
+    call.add_argument("--seconds", type=int, help="CS dial duration or incoming wait")
+    sms = sub.add_parser("sms", help="read the md1d journal or send a message")
+    messages = sms.add_subparsers(dest="verb", required=True)
+    inbox = messages.add_parser("list")
+    limit = inbox.add_mutually_exclusive_group()
+    limit.add_argument("--all", action="store_true")
+    limit.add_argument("--limit", type=int, default=20)
+    inbox.add_argument("--summary", action="store_true")
+    send = messages.add_parser("send")
+    send.add_argument("number", type=number)
+    send.add_argument("text")
+    request = sub.add_parser("ussd", help="send a USSD code via md1d")
+    request.add_argument("code")
+    request.add_argument("--summary", action="store_true", help="hide reply text")
+    data = sub.add_parser(
+        "data", help="inspect LTE or test a host over the lte namespace"
+    )
+    data.add_argument("verb", choices=["status", "ping", "https"])
+    data.add_argument("host", nargs="?", type=host)
+    args = parser.parse_args()
+    if args.action == "status":
+        print(json.dumps(status(), ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "imsd":
+        # Keep the exclusive lock across exec, including registration backoff.
+        lock = (IMS.parent / "daemon.lock").open("a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error("IMS daemon is already running")
+        os.set_inheritable(lock.fileno(), True)
+        os.execv(sys.executable, [sys.executable, "-u", str(ROOT / "volte/imsd.py")])
+    if args.action == "ims":
+        if args.verb == "logs":
+            cmd = ["journalctl", "-b", "-u", "x676b-imsd", "--no-pager", "-n", "60"]
+        else:
+            if args.verb in ("stop", "restart") and fields(CALL).get("bearer") == "ims":
+                parser.error("hang up the IMS call first")
+            cmd = ["systemctl", "--no-pager", args.verb, "x676b-imsd"]
+    if args.action == "ussd":
+        return ussd(args.code, args.summary)
+    if args.action == "sms":
+        if args.verb == "list":
+            if args.limit < 1:
+                parser.error("--limit must be positive, use --all for all messages")
+            cmd = [
+                ROOT / "sms/x676b-sms-list",
+                "--all" if args.all else str(args.limit),
+            ]
+            if args.summary:
+                cmd.append("--summary")
+        else:
+            if not args.text or not all(c.isprintable() for c in args.text):
+                parser.error("expected printable SMS text")
+            cmd = [ROOT / "sms/x676b-sms-send", args.number, args.text]
+    if args.action == "call":
+        if (args.verb == "dial") != bool(args.number):
+            parser.error("only dial requires a number")
+        if args.cs:
+            if args.verb not in ("dial", "answer"):
+                parser.error("--cs supports dial and answer")
+            cmd = [ROOT / "cs" / ("x676b-outcall" if args.number else "x676b-incall")]
+            if args.number:
+                cmd.append(args.number)
+            if args.seconds is not None:
+                if args.seconds < 1:
+                    parser.error("expected positive seconds")
+                cmd.append(str(args.seconds))
+        else:
+            if args.seconds is not None:
+                parser.error("--seconds requires --cs")
+            cmd = [ROOT / "volte/x676b-imsctl", args.verb]
+            if args.number:
+                cmd.append(args.number)
+    if args.action == "data":
+        if args.verb == "status":
+            if args.host:
+                parser.error("status takes no host")
+            cmd = ["ip", "-n", "lte", "-br", "address"]
+        else:
+            target = args.host or "ya.ru"
+            cmd = ["ip", "netns", "exec", "lte"]
+            if args.verb == "ping":
+                cmd += ["ping", "-c", "5", "-W", "2", target]
+            else:
+                if ":" in target:
+                    target = f"[{target}]"
+                cmd += [
+                    "curl",
+                    "-q",
+                    "--noproxy",
+                    "*",
+                    "--proto",
+                    "=https",
+                    "--max-time",
+                    "15",
+                    "-fsSL",
+                    "--max-redirs",
+                    "5",
+                    "-o",
+                    "/dev/null",
+                    "-w",
+                    "HTTP %{http_code} redirects=%{num_redirects} remote=%{remote_ip} local=%{local_ip} TLS=%{ssl_verify_result} bytes=%{size_download}\\n",
+                    f"https://{target}/",
+                ]
+    os.execvp(str(cmd[0]), list(map(str, cmd)))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)

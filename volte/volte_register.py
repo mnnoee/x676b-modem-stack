@@ -13,6 +13,7 @@ Verified flow against MTS Russia (250/01):
   8. Send protected REGISTER from port-c (5061) to server port-s -> expect 200 OK!
 """
 import base64
+import os
 import hashlib
 import re
 import socket
@@ -64,7 +65,7 @@ def cgla(ch, apdu):
     out = at(f'AT+CGLA={ch},{len(apdu)},"{apdu}"', 8000)
     m = re.search(r'\+CGLA:\s*\d+,\s*"([0-9A-Fa-f]+)"', out)
     if not m:
-        raise RuntimeError(f"CGLA failed: {out.strip()}")
+        raise RuntimeError("CGLA failed")
     return m.group(1).upper()
 
 
@@ -77,7 +78,7 @@ def sim_aka_auth(rand_b, autn_b):
         open_out = at(f'AT+CCHO="{aid}"', 6000)
         m = re.search(r"^(\d+)\s*$", open_out, re.M)
         if not m:
-            last_err = f"CCHO {aid_name} failed: {open_out.strip()}"
+            last_err = f"CCHO {aid_name} failed"
             continue
         ch = int(m.group(1))
         try:
@@ -91,7 +92,7 @@ def sim_aka_auth(rand_b, autn_b):
             data_hex = resp[:-4]
             print(f"AKA ({aid_name}): sw={sw} len={len(data_hex)//2}")
             if sw != "9000" or not data_hex:
-                last_err = f"{aid_name} sw={sw} resp={resp}"
+                last_err = f"{aid_name} sw={sw}"
                 continue
             b = bytes.fromhex(data_hex)
             if b[0] == 0xDB:
@@ -108,7 +109,7 @@ def sim_aka_auth(rand_b, autn_b):
                 auts_len = b[1]
                 auts = b[2:2 + auts_len]
                 return ("sync", auts)
-            last_err = f"{aid_name} unexpected tag 0x{b[0]:02x}: {data_hex}"
+            last_err = f"{aid_name} unexpected response"
         finally:
             at(f"AT+CCHC={ch}", 4000)
     raise RuntimeError(last_err or "AKA failed")
@@ -152,11 +153,11 @@ def setup_xfrm(ue_ip, pcscf_ip, ue_spi_c, ue_spi_s, ue_port_c, ue_port_s,
     for c in cmds:
         out = sh(c)
         if out.strip():
-            print("XFRM:", c, "=>", out.strip())
+            print("XFRM command failed")
 
 
 def sip_exchange_split(src_ip, send_port, recv_port, dst_ip, dst_port, pkt_bytes, timeout=10.0):
-    with open("/var/tmp/sip_tx_cur.bin", "wb") as f:
+    with open("sip_tx_cur.bin", "wb") as f:
         f.write(pkt_bytes)
     sender = f"""
 import select, socket
@@ -166,7 +167,7 @@ s_tx.bind(("{src_ip}", {send_port}))
 s_rx = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
 s_rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s_rx.bind(("{src_ip}", {recv_port}))
-pkt = open("/var/tmp/sip_tx_cur.bin", "rb").read()
+pkt = open("sip_tx_cur.bin", "rb").read()
 s_tx.sendto(pkt, ("{dst_ip}", {dst_port}))
 r, _, _ = select.select([s_rx, s_tx], [], [], {timeout})
 if not r:
@@ -180,13 +181,13 @@ else:
 s_tx.close()
 s_rx.close()
 """
-    with open("/var/tmp/sip_send_cur.py", "w") as f:
+    with open("sip_send_cur.py", "w") as f:
         f.write(sender)
-    return sh("ip netns exec ims python3 /var/tmp/sip_send_cur.py")
+    return sh("ip netns exec ims python3 sip_send_cur.py")
 
 
 def sip_exchange(src_ip, src_port, dst_ip, dst_port, pkt_bytes, timeout=8.0):
-    with open("/var/tmp/sip_tx_cur.bin", "wb") as f:
+    with open("sip_tx_cur.bin", "wb") as f:
         f.write(pkt_bytes)
     sender = f"""
 import socket
@@ -194,7 +195,7 @@ s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
 s.settimeout({timeout})
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("{src_ip}", {src_port}))
-pkt = open("/var/tmp/sip_tx_cur.bin", "rb").read()
+pkt = open("sip_tx_cur.bin", "rb").read()
 s.sendto(pkt, ("{dst_ip}", {dst_port}))
 try:
     data, addr = s.recvfrom(4096)
@@ -204,9 +205,9 @@ except Exception as e:
 finally:
     s.close()
 """
-    with open("/var/tmp/sip_send_cur.py", "w") as f:
+    with open("sip_send_cur.py", "w") as f:
         f.write(sender)
-    return sh("ip netns exec ims python3 /var/tmp/sip_send_cur.py")
+    return sh("ip netns exec ims python3 sip_send_cur.py")
 
 
 def parse_sec_server(hdr):
@@ -224,7 +225,23 @@ def parse_sec_server(hdr):
     return d
 
 
+def run_probe(entry):
+    from contextlib import chdir
+    from tempfile import TemporaryDirectory
+
+    # Keep generated workers and SIP messages private and short-lived.
+    with TemporaryDirectory(prefix="x676b-ims-", dir="/run") as folder, chdir(folder):
+        return entry()
+
+
+def sip_status(reply):
+    match = re.search(r"^SIP/2[.]0 ([0-9]{3})", reply, re.M)
+    return match[1] if match else "no response"
+
+
 def main():
+    if os.path.exists("/run/imsd/status"):
+        sys.exit("IMS service owns CID 2. Use x676b-modem instead.")
     keep = "--keep" in sys.argv
     imsi_out = at("AT+CIMI", 5000)
     imsi = re.search(r"(\d{14,15})", imsi_out).group(1)
@@ -232,7 +249,6 @@ def main():
     domain = f"ims.mnc0{imsi[3:5]}.mcc{imsi[:3]}.3gppnetwork.org"
     impi = f"{imsi}@{domain}"
     impu = f"sip:{impi}"
-    print(f"IMSI={imsi} IMPI={impi}")
 
     # 1. LTE + IMS PDN
     at("AT+EIMS=1", 5000)
@@ -251,7 +267,7 @@ def main():
         em = re.search(r"\+EIF:\s*(\d+),\s*ifup,\s*\d+,\s*([^,\r\n]+)", act)
         if em:
             break
-        print(f"CGACT attempt {attempt+1} failed: {act.strip().replace(chr(10), ' | ')}")
+        print(f"CGACT attempt {attempt+1} failed")
     if not em:
         print("FATAL: no +EIF ifup")
         at("AT+ERAT=6", 10000)
@@ -284,7 +300,6 @@ def main():
             ue_ip = gm.group(1)
             break
         time.sleep(0.5)
-    print(f"IMS if={ifname} UE={ue_ip} P-CSCF={pcscf}")
     if not ue_ip:
         at("AT+CGACT=0,2", 5000)
         at("AT+ERAT=6", 10000)
@@ -314,7 +329,7 @@ def main():
     )
     rx1 = sip_exchange(ue_ip, 5060, pcscf, 5060, reg1.encode())
     print("=== RX #1 ===")
-    print(rx1.strip())
+    print(sip_status(rx1))
     if "401 Unauthorized" not in rx1:
         print("Expected 401")
         if not keep:
@@ -335,22 +350,20 @@ def main():
     realm = rm.group(1)
     sec_srv_raw = sm.group(1).strip()
     sec_srv = parse_sec_server(sec_srv_raw)
-    print("Security-Server parsed:", sec_srv)
 
     raw_nonce = base64.b64decode(nonce_b64)
     rand_b, autn_b = raw_nonce[:16], raw_nonce[16:32]
-    print(f"AKA RAND={rand_b.hex()} AUTN={autn_b.hex()}")
 
     # 4. SIM AKA
     status, aka_data = sim_aka_auth(rand_b, autn_b)
     if status != "ok":
-        print(f"AKA returned {status}: {aka_data.hex()}")
+        print("AKA failed", status)
         if not keep:
             at("AT+CGACT=0,2", 5000)
             at("AT+ERAT=6", 10000)
         return 5
     res_b, ck_b, ik_b = aka_data
-    print(f"AKA OK: RES({len(res_b)})={res_b.hex()} IK({len(ik_b)})={ik_b.hex()} CK({len(ck_b)})={ck_b.hex()}")
+    print("AKA OK")
 
     # 5. Digest response + IPsec xfrm
     cnonce = uuid.uuid4().hex[:8]
@@ -383,13 +396,10 @@ def main():
         f"Expires: 600000\r\n"
         f"Content-Length: 0\r\n\r\n"
     )
-    print(f"=== SENDING PROTECTED REGISTER #2 [{ue_ip}]:{UE_PORT_C} -> [{pcscf}]:{sec_srv['port-s']} (listen {UE_PORT_S}+{UE_PORT_C}) ===")
+    print("Sending protected REGISTER")
     rx2 = sip_exchange_split(ue_ip, UE_PORT_C, UE_PORT_S, pcscf, sec_srv["port-s"], reg2.encode(), timeout=10.0)
     print("=== RX #2 ===")
-    print(rx2.strip())
-    if "NO_REPLY" in rx2 or "401" in rx2:
-        print("=== XFRM STATS ===")
-        print(sh("ip netns exec ims ip -s xfrm state"))
+    print(sip_status(rx2))
 
     if not keep:
         sh("ip netns exec ims ip xfrm state flush; ip netns exec ims ip xfrm policy flush")
@@ -399,4 +409,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_probe(main))
