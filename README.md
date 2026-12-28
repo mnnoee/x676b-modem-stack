@@ -1,26 +1,36 @@
 # x676b-modem-stack
 
-[Русский](README.ru.md) · [Command reference (Russian)](CLI.ru.md) · [IMS (Russian)](volte/IMS.md)
+**English** · [Русский](README.ru.md) · [User guide](CLI.md) · [IMS internals](volte/IMS.md)
 
-Linux telephony tools for the Infinix Note 12 Pro (X676B, MediaTek MT6789).
-The `x676b-modem` CLI uses `md1d` for calls, SMS and USSD.
-The `x676b-imsd` service maintains IMS registration and handles incoming
-VoLTE calls. The stack runs without Android RIL, Binder or proprietary Android libraries.
+`x676b-modem` provides Linux telephony on the Infinix Note 12 Pro
+(X676B, MediaTek MT6789). Use one command to make and receive calls,
+read and send SMS, issue USSD requests and check internet access over LTE.
+
+The `x676b-imsd` service keeps VoLTE registered and handles incoming calls
+after you close the terminal. Voice travels over RTP with AMR-WB.
+Circuit-switched (CS) calling is also available. The stack runs without
+Android RIL, Binder or Android libraries.
 
 **Tested on MTS.** Other carriers have not been tested.
 
-## Requirements
+## Prerequisites
 
-- Linux with MD1, CCCI, CCMNI, IPv6, network namespaces and XFRM ESP support.
-- A configured `md1d` with its AT socket and SMS body support. VoLTE requires an IMS-enabled SIM.
-- Python 3.12 or later, systemd and iproute2. Network checks use ping and curl.
-- VoLTE audio uses ALSA, the VoiceCall/Earpiece UCM2 profile, the OpenCORE AMR-WB decoder and the vo-amrwbenc encoder.
-- Circuit-switched calls require pcm2ctl, speechd and x676b-sph-param.
+Start with a working MD1 modem on the phone. Provision the kernel,
+modem firmware, `md1d` and device audio profile separately.
+
+| Component | Requirements |
+| --- | --- |
+| System | Linux with CCCI and CCMNI, systemd, Python 3.12+, Bash, iproute2 |
+| Modem | `md1d` with an AT socket, URC events and SMS body support |
+| VoLTE | SIM provisioned for VoLTE, IPv6 SLAAC, network namespaces, XFRM ESP |
+| VoLTE audio | alsa-utils, a UCM2 profile for `mt6789mt6366` with `VoiceCall` and `Earpiece`, [AMR-WB libraries](volte/IMS.md) |
+| CS calls | `pcm2ctl`, `speechd`, `x676b-sph-param` |
+| Internet checks | A working data connection in the `lte` namespace, `ping`, `curl` and CA certificates |
 
 ## Install
 
-On the phone, with the modem running and no active call, run these commands
-as root from the repository directory.
+On the phone, open the repository directory as root. End any active call
+before running these commands.
 
 ```sh
 ./install.sh
@@ -29,26 +39,44 @@ systemctl enable --now x676b-imsd.service
 x676b-modem status
 ```
 
-When updating a running service, run `x676b-modem ims restart`.
-The installer provides the CLI, compatibility commands and IMS service.
-Provision the kernel, firmware, md1d and carrier data connection separately.
+The installer places the command in `/usr/local/bin`, modules in
+`/usr/local/lib/x676b-modem` and the service unit in `/etc/systemd/system`.
+Configure mobile internet access separately.
 
-## Usage
+## Take your first call
+
+Run `x676b-modem status` and wait for `md1 = READY`, `ims.state = REGISTERED`
+and `call.call_state = IDLE`. Call the device. When the call state changes
+to `RINGING`, run `x676b-modem call answer`. Check that both parties can
+hear each other, then run `x676b-modem call hangup`. The line should return to `IDLE`.
+
+See the [user guide](CLI.md) for outgoing calls, SMS, USSD and LTE checks.
+If registration stalls, follow the [IMS troubleshooting guide](volte/IMS.md).
+
+## Upgrade
+
+When the line is idle, run these commands from the new version's directory.
 
 ```sh
-x676b-modem --help
-x676b-modem ims status
-x676b-modem call status
-x676b-modem sms list --summary
-x676b-modem data status
+./install.sh
+systemctl daemon-reload
+x676b-modem ims restart
+x676b-modem status
 ```
 
-Voice calls use VoLTE with AMR-WB by default. Use `--cs` for circuit-switched
-calls. The CLI also supports sending SMS, reading text and PDU messages,
-issuing single USSD requests and testing mobile connectivity.
+## Development
 
-Call details, messages and carrier replies may contain personal data.
-Use synthetic examples in public bug reports.
+The tests use Python 3.12+ and local Unix sockets on Linux. They run without
+a modem or SIM. Run both commands from the repository root.
+
+```sh
+python3 -m unittest
+(cd volte && python3 -m unittest)
+```
+
+When reporting a problem, include the revision, action, expected result and
+observed state. Remove phone numbers, SIM identifiers, messages, network
+addresses and keys. Use fictional data in reproductions.
 
 ## License
 

@@ -1,39 +1,71 @@
-# VoLTE и IMS
+# VoLTE and IMS on X676B
 
-[Установка](../README.ru.md) · [Команды](../CLI.ru.md)
+[Installation](../README.md) · [Commands](../CLI.md) · [Русский](IMS.ru.md)
 
-Служба `x676b-imsd.service` запускает `x676b-modem imsd`.
-Она использует CID 2 для APN ims и отдельное сетевое пространство
-имён `ims`. Не запускайте одновременно со службой диагностические
-скрипты `volte_*.py`. Они управляют тем же подключением и правилами IPsec.
+## Registration
 
-## Регистрация
+The `x676b-imsd.service` unit runs `x676b-modem imsd`. The daemon accesses
+the SIM through `md1d` and uses data context CID 2 for the `ims` APN.
+Reserve this context for IMS. Mobile internet uses a separate `lte` namespace.
 
-Демон получает адрес IPv6 через SLAAC и адрес P-CSCF через модем.
-После ответа 401 на REGISTER он выполняет AKA через SIM и создаёт
-четыре пары SA и политик XFRM. Для сигнализации используются UDP
-и входящий TCP. После успешной регистрации служба планирует обновление
-на половину подтверждённого срока действия. При остановке она запрашивает
-снятие регистрации и удаляет свои правила.
+Check `ims.state` in the output of `x676b-modem status`.
 
-Статус регистрации доступен через `x676b-modem status`. В состоянии
-`BACKOFF` проверьте готовность MD1, регистрацию в LTE и наличие IPv6
-на IMS-интерфейсе. При сбое служба сама повторяет попытку.
+| State | Daemon activity |
+| --- | --- |
+| `PDN_WAIT` | Connects to IMS, obtains a global IPv6 address via SLAAC and discovers the carrier proxy (P-CSCF) |
+| `REGISTERING` | Sends SIP REGISTER, performs AKA through the SIM and configures IPsec |
+| `REGISTERED` | Accepts calls and waits for the scheduled refresh |
+| `RE_REGISTERING` | Refreshes registration using existing IPsec rules when available |
+| `BACKOFF` | Waits before retrying. The delay increases from 2 to 60 seconds |
 
-## Голос
+An initial SIP 401 requests authentication. A 200 OK confirms registration.
+After registration, `ims.expires` reports the negotiated lifetime in seconds.
+It stays constant as time passes. By default the daemon schedules a refresh
+halfway through that lifetime, capped at 24 hours. Each successful registration
+increments `ims.registrations`.
 
-Входящий вызов ожидает ручного ответа. После ACK демон связывает
-RTP с ALSA через профиль UCM2 VoiceCall/Earpiece. Используется AMR-WB
-16 кГц, 23,85 кбит/с, один кадр на 20 мс. Поддерживаются octet-aligned
-и bandwidth-efficient. Завершение вызова освобождает PCM и отключает
-разговорный усилитель.
+The daemon checks IPv6, P-CSCF and XFRM rules on modem events and every
+30 seconds. A change triggers reconnection to IMS. Scheduled refreshes
+leave the mobile internet service running. During a normal shutdown with
+working IPsec, the daemon sends REGISTER with a zero lifetime.
 
-Поддерживается один разговор и один аудиопоток RTP/AVP по IPv6.
-Нет удержания, PRACK, SDP preconditions и переноса медиапотока
-при смене локального адреса. Для CS используйте профиль 8 кГц, два канала.
+## Signaling and audio
 
-## Конфиденциальность
+The daemon uses UDP ports 5061 and 5062 and listens on TCP port 5062 in
+the `ims` namespace. An incoming INVITE with a supported SDP offer receives
+100 Trying and 180 Ringing. When you answer, the daemon sends 200 OK
+and waits for ACK. Ending an established dialog with BYE releases the audio devices.
 
-Для публичных отчётов достаточно последовательности состояний и кодов SIP.
-Исключите номера, данные SIM, сетевые адреса, заголовки авторизации,
-ключи IPsec и содержимое сообщений. Полный вывод XFRM может содержать ключи.
+| Parameter | Value |
+| --- | --- |
+| RTP | IPv6, AMR-WB at 16 kHz, mode 8 (23.85 kbps), 20 ms frames |
+| Incoming SDP | Octet-aligned or bandwidth-efficient, RTCP mux when negotiated |
+| PCM | S16_LE, 16 kHz, mono |
+| ALSA | Playback `hw:0,0`, capture `hw:0,9` |
+| UCM2 | Card `mt6789mt6366`, verb `VoiceCall`, device `Earpiece` |
+| Encoder | `/usr/local/lib/libvo-amrwbenc.so.0` |
+| Decoder | `libopencore-amrwb.so.0` on the dynamic loader search path |
+
+The service handles one call at a time. Call hold, PRACK, SDP preconditions
+and media migration after a local address change are unsupported.
+CS calls use a separate two-channel 8 kHz path.
+
+## Troubleshooting
+
+```sh
+x676b-modem status
+x676b-modem ims status
+x676b-modem ims logs
+```
+
+| Symptom | What to check |
+| --- | --- |
+| `md1` never reaches `READY` | Check that `md1d` is running and can access the SIM |
+| Persistent `PDN_WAIT` | Verify VoLTE provisioning, CID 2 assignment and IPv6 availability |
+| Repeated `BACKOFF` | Inspect `ims.error` and the last REGISTER response code. Verify kernel XFRM ESP support |
+| The call stays in `RINGING` | Run `x676b-modem call answer`. If the state remains `ANSWERING`, check for ACK |
+| `ACTIVE` with no audio | Check codec libraries, the UCM2 profile and availability of both PCM devices. Hang up before changing settings |
+
+For public reports, share the sequence of states and SIP response codes.
+Full SIP messages, SMS content, packet captures and XFRM output may expose
+personal information or session keys.
