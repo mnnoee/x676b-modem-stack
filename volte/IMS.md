@@ -2,6 +2,11 @@
 
 [Installation](../README.md) · [Commands](../CLI.md) · [Русский](IMS.ru.md)
 
+> [!IMPORTANT]
+> VoLTE has been tested on the X676B on MTS. This repository does not include
+> a bootable Linux image. This guide assumes Linux already boots on the phone,
+> the modem works through `md1d` and audio is configured. See [prerequisites](../README.md).
+
 ## Registration
 
 The `x676b-imsd.service` unit runs `x676b-modem imsd`. The daemon accesses

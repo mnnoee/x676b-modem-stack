@@ -2,6 +2,14 @@
 
 **English** · [Русский](README.ru.md) · [User guide](CLI.md) · [IMS internals](volte/IMS.md)
 
+> [!IMPORTANT]
+> **Linux telephony works on the X676B and has been tested on MTS.**
+> This repository does not yet include a bootable Linux image for the phone.
+> If you are starting from stock Android, you will need to set up Linux boot,
+> a kernel with device support, the modem and audio yourself.
+> This requires experience with embedded Linux.
+> The `install.sh` script installs the telephony tools and IMS service on a running Linux system.
+
 `x676b-modem` provides Linux telephony on the Infinix Note 12 Pro
 (X676B, MediaTek MT6789). Use one command to make and receive calls,
 read and send SMS, issue USSD requests and check internet access over LTE.
@@ -11,7 +19,7 @@ after you close the terminal. Voice travels over RTP with AMR-WB.
 Circuit-switched (CS) calling is also available. The stack runs without
 Android RIL, Binder or Android libraries.
 
-**Tested on MTS.** Other carriers have not been tested.
+Other carriers have not been tested.
 
 ## Prerequisites
 
