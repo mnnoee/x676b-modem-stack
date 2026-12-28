@@ -4,6 +4,9 @@
 
 > [!IMPORTANT]
 > **Linux telephony works on the X676B and has been tested on MTS.**
+> The telephony stack may also work on other devices with the MediaTek Helio G99 (MT6789),
+> but we have not tested it on those devices.
+>
 > This repository does not yet include a bootable Linux image for the phone.
 > If you are starting from stock Android, you will need to set up Linux boot,
 > a kernel with device support, the modem and audio yourself.
